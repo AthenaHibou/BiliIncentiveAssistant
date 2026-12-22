@@ -10,7 +10,13 @@ from .auth import login_and_get_cookies
 from .clock_sync import NetworkClock
 from .accounts import AccountStore, DEFAULT_ACCOUNT
 from .client import BiliRewardClient, format_cookies_text
-from .errors import BiliCookieInvalidError, BiliRewardError, BiliRewardTimeoutError
+from .errors import (
+    BiliAwardInfoIncompleteError,
+    BiliCookieInvalidError,
+    BiliRequestError,
+    BiliRewardError,
+    BiliRewardTimeoutError,
+)
 from .logging_utils import EventLogger, ScopedLogger
 from .models import (
     AwardInfo,
@@ -208,19 +214,44 @@ class RewardService:
             )
 
     def refresh_prepared_task(
-        self, task: PreparedLinkTask, *, qr_callback=None, cancel_check=None
+        self,
+        task: PreparedLinkTask,
+        *,
+        qr_callback=None,
+        cancel_check=None,
+        retry_seconds: float | None = None,
     ) -> None:
         BiliRewardClient._check_cancel(cancel_check)
+        deadline = None if retry_seconds is None else time.monotonic() + max(0.0, retry_seconds)
         try:
             self.account_identity = self._check_account_identity(
-                task.client.ensure_logged_in(cancel_check=cancel_check, log_callback=task.logger.log))
+                task.client.ensure_logged_in(
+                    cancel_check=cancel_check,
+                    log_callback=task.logger.log,
+                    retry_seconds=retry_seconds,
+                )
+            )
         except BiliCookieInvalidError:
             task.client = self._client(
                 task.options, task.logger, qr_callback, cancel_check, stale=task.client
             )
-        task.award_info = task.client.get_award_info(
-            task.task_id, log_callback=task.logger.log, cancel_check=cancel_check
-        )
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0 and task.award_info is not None:
+            task.logger.log("[领取-任务信息] 失败: 预热预算已耗尽，沿用已获取的奖励信息继续等待")
+            return
+        try:
+            task.award_info = task.client.get_award_info(
+                task.task_id,
+                log_callback=task.logger.log,
+                cancel_check=cancel_check,
+                retry_seconds=remaining,
+            )
+        except (BiliAwardInfoIncompleteError, BiliRequestError) as exc:
+            if task.award_info is None:
+                raise
+            task.logger.log(
+                f"[领取-任务信息] 失败: 预热刷新失败，沿用已获取的奖励信息继续等待；原因={exc}"
+            )
 
     def prepare_link_task(
         self,

@@ -17,6 +17,10 @@ class BiliRetryableResponseError(BiliRequestError):
     """A frequency response or explicitly permitted risk response to retry."""
 
 
+class BiliAwardInfoIncompleteError(BiliRewardError):
+    """Raised when mission info returns code=0 with missing required fields."""
+
+
 class BiliRateLimitError(BiliRewardError):
     """Stop the current task on rate limiting or risk control."""
 

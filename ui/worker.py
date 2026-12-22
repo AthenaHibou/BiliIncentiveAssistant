@@ -9,6 +9,7 @@ from typing import Any
 
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
+from core.constants import MISSION_INFO_RETRY_SECONDS
 from core.errors import BiliRewardCancelledError, BiliRewardError, LoginCancelledError
 from core.logging_utils import format_log_line
 from core.models import (
@@ -138,6 +139,13 @@ class ClaimWorker(QObject):
                         if self._claim_controls[index].is_cancelled():
                             continue
                         try:
+                            refresh_budget = max(
+                                0.0,
+                                min(
+                                    MISSION_INFO_RETRY_SECONDS,
+                                    target - self.service.clock.now() - 3.0,
+                                ),
+                            )
                             self.service.refresh_prepared_task(
                                 task,
                                 qr_callback=lambda qr, idx=index: (
@@ -147,6 +155,7 @@ class ClaimWorker(QObject):
                                     self._is_login_cancelled()
                                     or self._claim_controls[idx].is_cancelled()
                                 ),
+                                retry_seconds=refresh_budget,
                             )
                         except BiliRewardCancelledError:
                             if (

@@ -22,6 +22,7 @@ from .constants import (
     WEB_LOCATION,
 )
 from .errors import (
+    BiliAwardInfoIncompleteError,
     BiliCookieInvalidError,
     BiliRateLimitError,
     BiliRequestError,
@@ -157,18 +158,21 @@ class BiliRewardClient:
         # requests have a separate bounded window and release capacity while waiting.
         claim = url.split("?", 1)[0] == MISSION_RECEIVE_URL
         deadline = time.monotonic() + MISSION_INFO_RETRY_SECONDS
+        setup_deadline = getattr(self._local, "setup_deadline", None)
+        if setup_deadline is not None:
+            deadline = min(deadline, setup_deadline)
         while True:
             try:
                 return self._request_json_once(url, data, headers)
             except BiliRetryableResponseError as exc:
-                if claim or time.monotonic() >= deadline:
+                delay = max(self.request_interval, MISSION_INFO_RETRY_INTERVAL)
+                if claim or time.monotonic() + delay >= deadline:
                     raise
                 callback = getattr(self._local, "log_callback", None)
-                delay = max(self.request_interval, MISSION_INFO_RETRY_INTERVAL)
                 if callback is not None:
                     callback(str(exc))
                     callback(f"[重试-等待] 阶段=任务准备, 响应处理后等待={delay * 1000:.3f} ms；原因={exc}")
-                until = min(deadline, time.monotonic() + delay)
+                until = time.monotonic() + delay
                 while time.monotonic() < until:
                     self._check_request()
                     self.limiter.check_blocked()
@@ -280,9 +284,9 @@ class BiliRewardClient:
         if isinstance(details, dict):
             message += " " + str(details.get("message") or "")
         normalized = message.upper().replace(" ", "")
-        risk = payload.get("code") in (-352, -412, -509) or any(
+        risk = payload.get("code") in (-352, -412, -509, 202101) or any(
             marker in normalized
-            for marker in ("IP访问异常", "IP异常")
+            for marker in ("IP访问异常", "IP异常", "账号行为异常")
         )
         frequent = payload.get("code") in (-702, -705) or any(
             marker in normalized for marker in (
@@ -339,10 +343,14 @@ class BiliRewardClient:
             self._local.fetching_keys = False
 
     def ensure_logged_in(self, *, cancel_check: OptionalCancelCheck = None,
-                         log_callback: OptionalLogCallback = None) -> dict:
+                         log_callback: OptionalLogCallback = None,
+                         retry_seconds: float | None = None) -> dict:
         previous = getattr(self._local, "check", None)
         previous_log = getattr(self._local, "log_callback", None)
+        previous_deadline = getattr(self._local, "setup_deadline", None)
         self._local.log_callback = log_callback
+        if retry_seconds is not None:
+            self._local.setup_deadline = time.monotonic() + max(0.0, retry_seconds)
         if cancel_check is not None:
             self._local.check = lambda: self._check_cancel(cancel_check)
         try:
@@ -359,6 +367,7 @@ class BiliRewardClient:
         finally:
             self._local.check = previous
             self._local.log_callback = previous_log
+            self._local.setup_deadline = previous_deadline
 
     def get_web_sign(self, params: Optional[dict[str, str]] = None) -> str:
         raw_params = dict(params or {})
@@ -410,10 +419,14 @@ class BiliRewardClient:
         *,
         log_callback: OptionalLogCallback = None,
         cancel_check: OptionalCancelCheck = None,
+        retry_seconds: float | None = None,
     ) -> AwardInfo:
-        deadline = time.monotonic() + MISSION_INFO_RETRY_SECONDS
+        window = MISSION_INFO_RETRY_SECONDS if retry_seconds is None else max(0.0, retry_seconds)
+        deadline = time.monotonic() + window
         previous_log = getattr(self._local, "log_callback", None)
+        previous_deadline = getattr(self._local, "setup_deadline", None)
         self._local.log_callback = log_callback
+        self._local.setup_deadline = deadline
         self._local.check = lambda: self._check_cancel(cancel_check)
         try:
             while True:
@@ -423,41 +436,61 @@ class BiliRewardClient:
                 )
                 code, message = payload.get("code", -1), payload.get("message", "")
                 if code == 0:
-                    data = payload.get("data") or {}
+                    raw_data = payload.get("data")
+                    data = raw_data if isinstance(raw_data, dict) else {}
+                    raw_reward = data.get("reward_info")
+                    reward_info = raw_reward if isinstance(raw_reward, dict) else {}
                     result = AwardInfo(
-                        str(data.get("act_id") or ""),
-                        str(data.get("act_name") or ""),
-                        str(data.get("task_name") or ""),
-                        str((data.get("reward_info") or {}).get("award_name") or ""),
+                        str(data.get("act_id") or "").strip(),
+                        str(data.get("act_name") or "").strip(),
+                        str(data.get("task_name") or "").strip(),
+                        str(reward_info.get("award_name") or "").strip(),
                     )
-                    if not all(
-                        (
-                            result.act_id,
-                            result.act_name,
-                            result.task_name,
-                            result.award_name,
+                    missing = [
+                        name
+                        for name, value in (
+                            ("act_id", result.act_id),
+                            ("act_name", result.act_name),
+                            ("task_name", result.task_name),
+                            ("award_name", result.award_name),
                         )
-                    ):
-                        raise BiliRewardError("奖励信息字段不完整，无法继续领取")
-                    return result
-                error = BiliRewardError(
-                    format_api_failure("领取-任务信息", code, message)
-                )
-                if should_relogin_from_error(error):
-                    raise BiliCookieInvalidError(str(error))
+                        if not value
+                    ]
+                    if not missing:
+                        return result
+                    detail = (
+                        "[领取-任务信息] 失败: 奖励信息字段不完整"
+                        f"（缺失={','.join(missing)}, data类型={type(raw_data).__name__}, "
+                        f"reward_info类型={type(raw_reward).__name__}）"
+                    )
+                    error = BiliAwardInfoIncompleteError(f"{detail}，无法继续领取")
+                    retryable = True
+                else:
+                    detail = format_api_failure("领取-任务信息", code, message)
+                    error = BiliRewardError(detail)
+                    if should_relogin_from_error(error):
+                        raise BiliCookieInvalidError(detail)
+                    retryable = code in (-702, -705)
                 if log_callback is not None:
-                    log_callback(str(error))
-                if code not in (-702, -705) or time.monotonic() >= deadline:
+                    log_callback(detail)
+                delay = max(self.request_interval, MISSION_INFO_RETRY_INTERVAL)
+                if not retryable or time.monotonic() + delay >= deadline:
                     raise error
-                until = min(deadline, time.monotonic() + MISSION_INFO_RETRY_INTERVAL)
+                if log_callback is not None:
+                    log_callback(
+                        f"[重试-等待] 阶段=任务准备, 响应处理后等待={delay * 1000:.3f} ms；原因={detail}"
+                    )
+                until = time.monotonic() + delay
                 while time.monotonic() < until:
                     self._check_request()
+                    self.limiter.check_blocked()
                     time.sleep(min(0.05, max(0.0, until - time.monotonic())))
                 if time.monotonic() >= deadline:
                     raise error
         finally:
             self._local.check = None
             self._local.log_callback = previous_log
+            self._local.setup_deadline = previous_deadline
 
     def claim_award(
         self,

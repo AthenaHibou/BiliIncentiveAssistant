@@ -4,9 +4,11 @@ from unittest.mock import Mock, patch
 
 from core.client import BiliRewardClient
 from core.constants import NAV_URL
-from core.errors import (BiliRateLimitError, BiliRewardError, BiliRewardCancelledError,
-                         BiliRewardTimeoutError, BiliRetryableResponseError)
-from core.models import AwardInfo, ClaimExecutionControl, RunSettings
+from core.errors import (BiliAwardInfoIncompleteError, BiliCookieInvalidError,
+                         BiliRateLimitError, BiliRequestError, BiliRewardError,
+                         BiliRewardCancelledError, BiliRewardTimeoutError,
+                         BiliRetryableResponseError)
+from core.models import AwardInfo, ClaimExecutionControl, ClaimOptions, PreparedLinkTask, RunSettings
 from core.network import RequestLimiter
 from core.service import RewardService
 from ui.worker import LoginWorker
@@ -53,9 +55,10 @@ class FrequencyRetryTests(unittest.TestCase):
 
     def test_explicit_risk_defaults_to_stop_and_opt_in_retries(self):
         cases = [(412, {}), (429, {}),
-                 *[(200, {"code": code}) for code in (-352, -412, -509)],
+                 *[(200, {"code": code}) for code in (-352, -412, -509, 202101)],
                  (200, {"code": 999, "message": "IP 访问异常"}),
-                 (200, {"code": -702, "message": "IP异常"})]
+                 (200, {"code": -702, "message": "IP异常"}),
+                 (200, {"code": 999, "message": "当前账号行为异常，无法领奖"})]
         for status, payload in cases:
             for ignore in (False, True):
                 with self.subTest(status=status, payload=payload, ignore=ignore):
@@ -130,3 +133,90 @@ class FrequencyRetryTests(unittest.TestCase):
                     self.assertEqual(create.call_args.args[0].ignore_risk_control, ignore)
                 finally:
                     service.close()
+
+    def test_incomplete_award_info_logs_and_retries_until_complete(self):
+        client = self.client()
+        logs = []
+        valid = {
+            "code": 0,
+            "data": {
+                "act_id": "act-1",
+                "act_name": "活动",
+                "task_name": "任务",
+                "reward_info": {"award_name": "奖励"},
+            },
+        }
+        client._session().request.side_effect = [
+            response({"code": 0, "data": {"act_id": "act-1", "act_name": "   ", "reward_info": None}}),
+            response({"code": 0, "data": []}),
+            response(valid),
+        ]
+        with patch("core.client.MISSION_INFO_RETRY_INTERVAL", 0.001):
+            info = client.get_award_info("task", log_callback=logs.append, retry_seconds=2.0)
+        self.assertEqual(info, AwardInfo("act-1", "活动", "任务", "奖励"))
+        self.assertEqual(client._session().request.call_count, 3)
+        self.assertTrue(any(
+            "[领取-任务信息] 失败: 奖励信息字段不完整" in line
+            and "缺失=act_name,task_name,award_name" in line
+            and "reward_info类型=NoneType" in line
+            for line in logs
+        ))
+        self.assertTrue(any("data类型=list" in line for line in logs))
+        self.assertTrue(any("[重试-等待]" in line for line in logs))
+
+    def test_award_info_retry_window_bounds_incomplete_and_underlying_retries(self):
+        client = self.client()
+        client._session().request.return_value = response({"code": 0, "data": {}})
+        with patch("core.client.MISSION_INFO_RETRY_INTERVAL", 0.01):
+            with self.assertRaisesRegex(BiliAwardInfoIncompleteError, "奖励信息字段不完整.*act_id"):
+                client.get_award_info("task", retry_seconds=0.035)
+        self.assertGreaterEqual(client._session().request.call_count, 2)
+
+        client_freq = self.client()
+        client_freq._session().request.return_value = response({"code": -705, "message": "请求过于频繁"})
+        with patch("core.client.MISSION_INFO_RETRY_INTERVAL", 0.01):
+            with self.assertRaises(BiliRetryableResponseError):
+                client_freq.get_award_info("task", retry_seconds=0.035)
+        self.assertGreaterEqual(client_freq._session().request.call_count, 2)
+        self.assertLess(client_freq._session().request.call_count, 10)
+
+    def test_refresh_prepared_task_fallback_scope_and_budget_deduction(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = RewardService(root)
+            try:
+                client = self.client()
+                client.ensure_logged_in = Mock(return_value={"mid": 123})
+                logger = Mock()
+                task = PreparedLinkTask(0, "", "task", ClaimOptions("task"), client, AWARD, logger)
+
+                for recoverable in (
+                    BiliAwardInfoIncompleteError("奖励信息字段不完整"),
+                    BiliRequestError("网络请求失败"),
+                    BiliRetryableResponseError("code=-705"),
+                ):
+                    with self.subTest(recoverable=type(recoverable).__name__):
+                        logger.reset_mock()
+                        client.get_award_info = Mock(side_effect=recoverable)
+                        service.refresh_prepared_task(task, retry_seconds=1.0)
+                        self.assertEqual(task.award_info, AWARD)
+                        self.assertTrue(any("沿用已获取的奖励信息" in call.args[0] for call in logger.log.call_args_list))
+
+                # If login verification consumes the whole warmup budget, skip optional award refresh.
+                logger.reset_mock()
+                client.get_award_info = Mock()
+                service.refresh_prepared_task(task, retry_seconds=0.0)
+                client.get_award_info.assert_not_called()
+                self.assertTrue(any("预热预算已耗尽" in call.args[0] for call in logger.log.call_args_list))
+
+                for fatal in (
+                    BiliRewardError("[领取-任务信息] 失败: code=-400, message=参数错误"),
+                    BiliCookieInvalidError("code=-101"),
+                    BiliRateLimitError("[限流] 202101"),
+                    BiliRewardCancelledError("[任务] 已取消"),
+                ):
+                    with self.subTest(fatal=type(fatal).__name__):
+                        client.get_award_info = Mock(side_effect=fatal)
+                        with self.assertRaises(type(fatal)):
+                            service.refresh_prepared_task(task, retry_seconds=1.0)
+            finally:
+                service.close()
